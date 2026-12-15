@@ -326,6 +326,7 @@ typedef enum {
 @property (nonatomic, assign) NSUInteger muteEventGen;
 @property (nonatomic, assign) NSInteger pressCountWhileVisible;
 @property (nonatomic, assign) CFAbsoluteTime lastSBHUDTime;
+@property (nonatomic, assign) CFAbsoluteTime morphingUntil;
 
 + (V18HUDManager *)shared;
 - (void)showVolume:(float)vol isRinger:(BOOL)isRinger headphones:(BOOL)hp fromSBHUD:(BOOL)fromSBHUD;
@@ -472,7 +473,24 @@ typedef enum {
     return CGPointMake(cx, 88.0f + 66.0f);
 }
 
-- (void)applyPillGeometryForStage:(V18PillStage)stage volume:(float)vol orientation:(UIInterfaceOrientation)ori {
+static CAMediaTimingFunction *V18GentleCurve(BOOL isExit) {
+    return isExit
+        ? [CAMediaTimingFunction functionWithControlPoints:0.42f :0.0f :0.28f :1.0f]
+        : [CAMediaTimingFunction functionWithControlPoints:0.25f :0.78f :0.28f :1.0f];
+}
+
+static void V18GentleAnimate(NSTimeInterval duration, BOOL isExit, void (^animations)(void), void (^completion)(BOOL finished)) {
+    [CATransaction begin];
+    [CATransaction setAnimationTimingFunction:V18GentleCurve(isExit)];
+    [UIView animateWithDuration:duration
+                          delay:0.0
+                        options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                     animations:animations
+                     completion:completion];
+    [CATransaction commit];
+}
+
+- (void)applyPillGeometryForStage:(V18PillStage)stage volume:(float)vol orientation:(UIInterfaceOrientation)ori animDuration:(NSTimeInterval)animDur {
     CGRect b = [self pillBoundsForStage:stage orientation:ori];
     CGPoint ctr = [self pillCenterForStage:stage orientation:ori];
     CGFloat angle = V18RotationAngleForOrientation(ori);
@@ -512,9 +530,34 @@ typedef enum {
     self.iconView.transform = CGAffineTransformIdentity; // Already rotated with pillShadow!
     self.iconView.alpha = (stage == V18PillStageSlim) ? 0.0f : 1.0f;
 
-    CGFloat rad = MIN(w, h) * 0.5f;
-    self.pillContainer.layer.cornerRadius = rad;
-    self.pillShadow.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:b cornerRadius:rad].CGPath;
+    // On iOS 6, cornerRadius & shadowPath snap instantly inside UIView animateWithDuration unless animated explicitly!
+    CGFloat newRad = MIN(w, h) * 0.5f;
+    CALayer *presContainer = (CALayer *)[self.pillContainer.layer presentationLayer];
+    CGFloat oldRad = presContainer ? presContainer.cornerRadius : self.pillContainer.layer.cornerRadius;
+    CGPathRef newPath = [UIBezierPath bezierPathWithRoundedRect:b cornerRadius:newRad].CGPath;
+    CALayer *presShadow = (CALayer *)[self.pillShadow.layer presentationLayer];
+    CGPathRef oldPath = (presShadow && presShadow.shadowPath) ? presShadow.shadowPath : self.pillShadow.layer.shadowPath;
+
+    if (animDur > 0.01 && fabsf((float)(newRad - oldRad)) > 0.25f) {
+        CAMediaTimingFunction *curve = V18GentleCurve(NO);
+        CABasicAnimation *radAnim = [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+        radAnim.fromValue = [NSNumber numberWithFloat:(float)oldRad];
+        radAnim.toValue = [NSNumber numberWithFloat:(float)newRad];
+        radAnim.duration = animDur;
+        radAnim.timingFunction = curve;
+        [self.pillContainer.layer addAnimation:radAnim forKey:@"v18CornerRadius"];
+
+        if (oldPath) {
+            CABasicAnimation *pathAnim = [CABasicAnimation animationWithKeyPath:@"shadowPath"];
+            pathAnim.fromValue = (__bridge id)oldPath;
+            pathAnim.toValue = (__bridge id)newPath;
+            pathAnim.duration = animDur;
+            pathAnim.timingFunction = curve;
+            [self.pillShadow.layer addAnimation:pathAnim forKey:@"v18ShadowPath"];
+        }
+    }
+    self.pillContainer.layer.cornerRadius = newRad;
+    self.pillShadow.layer.shadowPath = newPath;
 }
 
 - (void)hideWindowIfIdle {
@@ -543,40 +586,27 @@ typedef enum {
     }];
 }
 
-static void V18GentleAnimate(NSTimeInterval duration, BOOL isExit, void (^animations)(void), void (^completion)(BOOL finished)) {
-    [CATransaction begin];
-    CAMediaTimingFunction *fn = isExit
-        ? [CAMediaTimingFunction functionWithControlPoints:0.42f :0.0f :0.28f :1.0f]
-        : [CAMediaTimingFunction functionWithControlPoints:0.22f :0.82f :0.30f :1.0f];
-    [CATransaction setAnimationTimingFunction:fn];
-    [UIView animateWithDuration:duration
-                          delay:0.0
-                        options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
-                     animations:animations
-                     completion:completion];
-    [CATransaction commit];
-}
-
 - (void)scheduleSlimAndDismiss {
     self.volumeEventGen += 1;
     NSUInteger myGen = self.volumeEventGen;
 
-    // Slim down gently into iconic 9pt iOS 18 bar after 0.85s if not dragging
+    // Slim down slowly & smoothly into iconic 9pt iOS 18 bar after 0.85s if not dragging
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (self.volumeEventGen != myGen || self.isDragging || self.stage == V18PillStageHidden) return;
+        if (self.stage == V18PillStageSlim) return;
         self.stage = V18PillStageSlim;
-        V18GentleAnimate(0.34, NO, ^{
-            [self applyPillGeometryForStage:V18PillStageSlim volume:self.currentVolume orientation:self.activeOrientation];
+        V18GentleAnimate(0.54, NO, ^{
+            [self applyPillGeometryForStage:V18PillStageSlim volume:self.currentVolume orientation:self.activeOrientation animDuration:0.54];
         }, nil);
     });
 
-    // Glide smoothly back off screen edge after 1.85s idle
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Glide smoothly back off screen edge after 2.05s idle
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (self.volumeEventGen != myGen || self.isDragging || self.stage == V18PillStageHidden) return;
         self.stage = V18PillStageHidden;
         self.pressCountWhileVisible = 0;
         self.hudWindow.pillVisible = NO;
-        V18GentleAnimate(0.38, YES, ^{
+        V18GentleAnimate(0.40, YES, ^{
             self.pillShadow.center = [self pillCenterForStage:V18PillStageHidden orientation:self.activeOrientation];
             self.pillShadow.alpha = 0.0f;
         }, ^(BOOL finished) {
@@ -612,22 +642,32 @@ static void V18GentleAnimate(NSTimeInterval duration, BOOL isExit, void (^animat
     if (wasHidden) {
         self.pressCountWhileVisible = 1;
         self.stage = V18PillStageMedium;
-        [self applyPillGeometryForStage:V18PillStageHidden volume:clamped orientation:ori];
+        [self applyPillGeometryForStage:V18PillStageHidden volume:clamped orientation:ori animDuration:0.0];
         CGFloat angle = V18RotationAngleForOrientation(ori);
         self.pillShadow.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.94f, 0.94f),
                                                             CGAffineTransformMakeRotation(angle));
         self.pillShadow.alpha = 0.0f;
 
         V18GentleAnimate(0.38, NO, ^{
-            [self applyPillGeometryForStage:V18PillStageMedium volume:clamped orientation:ori];
+            [self applyPillGeometryForStage:V18PillStageMedium volume:clamped orientation:ori animDuration:0.38];
             self.pillShadow.alpha = 1.0f;
         }, nil);
     } else {
         self.pressCountWhileVisible += 1;
-        V18PillStage targetStage = self.isDragging ? V18PillStageExpanded : ((self.pressCountWhileVisible >= 3) ? V18PillStageSlim : self.stage);
+        V18PillStage prevStage = self.stage;
+        V18PillStage targetStage = self.isDragging ? V18PillStageExpanded : ((self.pressCountWhileVisible >= 2) ? V18PillStageSlim : self.stage);
         self.stage = targetStage;
-        V18GentleAnimate(0.20, NO, ^{
-            [self applyPillGeometryForStage:targetStage volume:clamped orientation:ori];
+        // Use a slow, velvety 0.54s morph when shrinking from Medium -> Slim; keep remaining morph pace if user keeps pressing!
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        NSTimeInterval dur = 0.22;
+        if (prevStage != targetStage) {
+            dur = 0.54;
+            self.morphingUntil = now + dur;
+        } else if (now < self.morphingUntil) {
+            dur = MAX(0.22, self.morphingUntil - now);
+        }
+        V18GentleAnimate(dur, NO, ^{
+            [self applyPillGeometryForStage:targetStage volume:clamped orientation:ori animDuration:dur];
             self.pillShadow.alpha = 1.0f;
         }, nil);
 
@@ -642,7 +682,7 @@ static void V18GentleAnimate(NSTimeInterval duration, BOOL isExit, void (^animat
 
 #pragma mark - Interactive Touch & Drag on the Volume Pill (Portrait & Landscape!)
 
-- (void)applyTouchPointToVolume:(CGPoint)ptInPill {
+- (void)applyTouchPointToVolume:(CGPoint)ptInPill animDuration:(NSTimeInterval)animDur {
     CGRect b = self.pillShadow.bounds;
     float frac = 0.5f;
     if ([self isLandscapeOrientation:self.activeOrientation]) {
@@ -654,7 +694,7 @@ static void V18GentleAnimate(NSTimeInterval duration, BOOL isExit, void (^animat
     }
     frac = MAX(0.0f, MIN(1.0f, frac));
     self.currentVolume = frac;
-    [self applyPillGeometryForStage:V18PillStageExpanded volume:frac orientation:self.activeOrientation];
+    [self applyPillGeometryForStage:V18PillStageExpanded volume:frac orientation:self.activeOrientation animDuration:animDur];
 
     self.isWritingFromDrag = YES;
     V18WriteSystemVolume(frac, self.isRingerMode);
@@ -665,8 +705,8 @@ static void V18GentleAnimate(NSTimeInterval duration, BOOL isExit, void (^animat
     if (self.stage == V18PillStageHidden) return;
     self.stage = V18PillStageExpanded;
     CGPoint pt = [tap locationInView:self.pillShadow];
-    V18GentleAnimate(0.26, NO, ^{
-        [self applyTouchPointToVolume:pt];
+    V18GentleAnimate(0.36, NO, ^{
+        [self applyTouchPointToVolume:pt animDuration:0.36];
     }, nil);
     [self scheduleSlimAndDismiss];
 }
@@ -677,12 +717,12 @@ static void V18GentleAnimate(NSTimeInterval duration, BOOL isExit, void (^animat
         self.isDragging = YES;
         self.volumeEventGen += 1;
         self.stage = V18PillStageExpanded;
-        V18GentleAnimate(0.26, NO, ^{
-            [self applyPillGeometryForStage:V18PillStageExpanded volume:self.currentVolume orientation:self.activeOrientation];
+        self.morphingUntil = CFAbsoluteTimeGetCurrent() + 0.36;
+        V18GentleAnimate(0.36, NO, ^{
+            [self applyTouchPointToVolume:pt animDuration:0.36];
         }, nil);
-        [self applyTouchPointToVolume:pt];
     } else if (pan.state == UIGestureRecognizerStateChanged) {
-        [self applyTouchPointToVolume:pt];
+        [self applyTouchPointToVolume:pt animDuration:0.0];
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled || pan.state == UIGestureRecognizerStateFailed) {
         self.isDragging = NO;
         [self scheduleSlimAndDismiss];

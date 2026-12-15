@@ -1,6 +1,6 @@
 Package: com.solidglass.volume18
 Name: Volume18
-Version: 1.0.2
+Version: 1.0.3
 Architecture: iphoneos-arm
 Description: Modern iOS 18 side volume bar and silent/ring pill for iOS 6. Works everywhere including Portrait, Landscape, fullscreen videos, and games.
 Maintainer: SolidGlass26
