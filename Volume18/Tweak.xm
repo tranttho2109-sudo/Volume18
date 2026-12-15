@@ -75,13 +75,20 @@ static UIInterfaceOrientation V18CurrentInterfaceOrientation(void) {
     if (app && [app respondsToSelector:activeSel]) {
         int ori = ((int (*)(id, SEL))objc_msgSend)(app, activeSel);
         if (ori >= UIInterfaceOrientationPortrait && ori <= UIInterfaceOrientationLandscapeRight) {
-            return (UIInterfaceOrientation)ori;
+            if (ori != UIInterfaceOrientationPortrait) return (UIInterfaceOrientation)ori;
         }
     }
-    UIDeviceOrientation devO = [UIDevice currentDevice].orientation;
-    if (devO == UIDeviceOrientationLandscapeLeft) return UIInterfaceOrientationLandscapeRight;
-    if (devO == UIDeviceOrientationLandscapeRight) return UIInterfaceOrientationLandscapeLeft;
-    if (devO == UIDeviceOrientationPortraitUpsideDown) return UIInterfaceOrientationPortraitUpsideDown;
+    SEL frontSel = NSSelectorFromString(@"_accessibilityFrontMostApplication");
+    if (app && [app respondsToSelector:frontSel]) {
+        id frontApp = ((id (*)(id, SEL))objc_msgSend)(app, frontSel);
+        SEL sbOriSel = NSSelectorFromString(@"statusBarOrientation");
+        if (frontApp && [frontApp respondsToSelector:sbOriSel]) {
+            int ori = ((int (*)(id, SEL))objc_msgSend)(frontApp, sbOriSel);
+            if (ori >= UIInterfaceOrientationPortrait && ori <= UIInterfaceOrientationLandscapeRight) {
+                return (UIInterfaceOrientation)ori;
+            }
+        }
+    }
     return UIInterfaceOrientationPortrait;
 }
 
@@ -275,8 +282,9 @@ static UIImage *V18MuteBellIcon(BOOL silent) {
     if (!self.pillVisible || !self.interactivePill || self.interactivePill.hidden || self.interactivePill.alpha < 0.05f) {
         return NO;
     }
-    CGRect hitRect = CGRectInset(self.interactivePill.frame, -12.0f, -10.0f);
-    return CGRectContainsPoint(hitRect, point);
+    CGPoint localPt = [self.interactivePill convertPoint:point fromView:self];
+    CGRect hitRect = CGRectInset(self.interactivePill.bounds, -12.0f, -12.0f);
+    return CGRectContainsPoint(hitRect, localPt);
 }
 
 @end
@@ -308,6 +316,7 @@ typedef enum {
 
 // State
 @property (nonatomic, assign) V18PillStage stage;
+@property (nonatomic, assign) UIInterfaceOrientation activeOrientation;
 @property (nonatomic, assign) float currentVolume;
 @property (nonatomic, assign) BOOL isRingerMode;
 @property (nonatomic, assign) BOOL headphonesPresent;
@@ -418,43 +427,92 @@ typedef enum {
     self.hudWindow = win;
 }
 
-- (CGRect)pillFrameForStage:(V18PillStage)stage {
-    CGFloat barY = 88.0f;
-    CGFloat barH = 132.0f;
-    if (stage == V18PillStageExpanded) {
-        return CGRectMake(10.0f, barY - 4.0f, 32.0f, barH + 8.0f);
-    }
-    if (stage == V18PillStageSlim) {
-        return CGRectMake(9.0f, barY, 9.0f, barH);
-    }
-    if (stage == V18PillStageMedium) {
-        return CGRectMake(10.0f, barY, 24.0f, barH);
-    }
-    return CGRectMake(-32.0f, barY, 22.0f, barH);
+- (BOOL)isLandscapeOrientation:(UIInterfaceOrientation)ori {
+    return (ori == UIInterfaceOrientationLandscapeLeft || ori == UIInterfaceOrientationLandscapeRight);
 }
 
-- (void)layoutPillContentsForBounds:(CGRect)b volume:(float)vol stage:(V18PillStage)stage {
+- (CGRect)pillBoundsForStage:(V18PillStage)stage orientation:(UIInterfaceOrientation)ori {
+    BOOL landscape = [self isLandscapeOrientation:ori];
+    CGFloat thick = 24.0f;
+    CGFloat len = landscape ? 156.0f : 132.0f;
+    if (stage == V18PillStageExpanded) {
+        thick = 32.0f;
+        len = landscape ? 168.0f : 140.0f;
+    } else if (stage == V18PillStageSlim) {
+        thick = 9.0f;
+    } else if (stage == V18PillStageHidden) {
+        thick = 22.0f;
+    }
+    return landscape ? CGRectMake(0.0f, 0.0f, len, thick) : CGRectMake(0.0f, 0.0f, thick, len);
+}
+
+- (CGPoint)pillCenterForStage:(V18PillStage)stage orientation:(UIInterfaceOrientation)ori {
+    CGRect sb = self.hudWindow.bounds;
+    CGRect b = [self pillBoundsForStage:stage orientation:ori];
+    if (ori == UIInterfaceOrientationLandscapeRight) {
+        // Home on right -> viewer's TOP-CENTER is (x = W - margin, y = H/2)
+        CGFloat thick = b.size.height;
+        CGFloat cx = (stage == V18PillStageHidden) ? (sb.size.width + 26.0f) : (sb.size.width - 14.0f - thick * 0.5f);
+        return CGPointMake(cx, sb.size.height * 0.5f);
+    }
+    if (ori == UIInterfaceOrientationLandscapeLeft) {
+        // Home on left -> viewer's TOP-CENTER is (x = margin, y = H/2)
+        CGFloat thick = b.size.height;
+        CGFloat cx = (stage == V18PillStageHidden) ? -26.0f : (14.0f + thick * 0.5f);
+        return CGPointMake(cx, sb.size.height * 0.5f);
+    }
+    if (ori == UIInterfaceOrientationPortraitUpsideDown) {
+        CGFloat thick = b.size.width;
+        CGFloat cx = (stage == V18PillStageHidden) ? (sb.size.width + 26.0f) : (sb.size.width - 10.0f - thick * 0.5f);
+        return CGPointMake(cx, sb.size.height - 154.0f);
+    }
+    // Portrait -> vertical pill on LEFT edge right beside hardware +/- buttons
+    CGFloat thick = b.size.width;
+    CGFloat cx = (stage == V18PillStageHidden) ? -26.0f : ((stage == V18PillStageSlim ? 9.0f : 10.0f) + thick * 0.5f);
+    return CGPointMake(cx, 88.0f + 66.0f);
+}
+
+- (void)applyPillGeometryForStage:(V18PillStage)stage volume:(float)vol orientation:(UIInterfaceOrientation)ori {
+    CGRect b = [self pillBoundsForStage:stage orientation:ori];
+    CGPoint ctr = [self pillCenterForStage:stage orientation:ori];
+    CGFloat angle = V18RotationAngleForOrientation(ori);
+
+    self.pillShadow.bounds = b;
+    self.pillShadow.center = ctr;
+    self.pillShadow.transform = CGAffineTransformMakeRotation(angle);
+    self.pillContainer.frame = b;
+
+    BOOL landscape = [self isLandscapeOrientation:ori];
     CGFloat w = b.size.width;
     CGFloat h = b.size.height;
     float clamped = MAX(0.0f, MIN(1.0f, vol));
-    CGFloat fillH = floorf((float)(h * clamped));
-    self.pillFill.frame = CGRectMake(0.0f, h - fillH, w, fillH);
-
-    // Icon sits cleanly near bottom of pill; switches dark/white automatically based on white fill height!
     CGFloat iconSide = 18.0f;
-    CGFloat iconY = h - iconSide - 6.0f;
-    self.iconView.bounds = CGRectMake(0.0f, 0.0f, iconSide, iconSide);
-    self.iconView.center = CGPointMake(w * 0.5f, iconY + iconSide * 0.5f);
-    BOOL overWhite = (fillH >= (h - iconY - iconSide * 0.45f));
+    BOOL overWhite = NO;
+
+    if (landscape) {
+        // Horizontal fill: LEFT (0%) -> RIGHT (100%), speaker icon cleanly on left end!
+        CGFloat fillW = floorf((float)(w * clamped));
+        self.pillFill.frame = CGRectMake(0.0f, 0.0f, fillW, h);
+        CGFloat iconX = 6.0f;
+        self.iconView.bounds = CGRectMake(0.0f, 0.0f, iconSide, iconSide);
+        self.iconView.center = CGPointMake(iconX + iconSide * 0.5f, h * 0.5f);
+        overWhite = (fillW >= (iconX + iconSide * 0.55f));
+    } else {
+        // Vertical fill: BOTTOM (0%) -> TOP (100%), speaker icon cleanly at bottom!
+        CGFloat fillH = floorf((float)(h * clamped));
+        self.pillFill.frame = CGRectMake(0.0f, h - fillH, w, fillH);
+        CGFloat iconY = h - iconSide - 6.0f;
+        self.iconView.bounds = CGRectMake(0.0f, 0.0f, iconSide, iconSide);
+        self.iconView.center = CGPointMake(w * 0.5f, iconY + iconSide * 0.5f);
+        overWhite = (fillH >= (h - iconY - iconSide * 0.45f));
+    }
+
     UIColor *ink = overWhite ? [UIColor colorWithWhite:0.12f alpha:0.92f] : [UIColor colorWithWhite:1.0f alpha:0.92f];
     self.iconView.image = V18SpeakerIcon(clamped, self.isRingerMode, self.headphonesPresent, ink);
+    self.iconView.transform = CGAffineTransformIdentity; // Already rotated with pillShadow!
     self.iconView.alpha = (stage == V18PillStageSlim) ? 0.0f : 1.0f;
 
-    // Rotate only the icon so it is ALWAYS upright in Portrait AND Landscape movies!
-    UIInterfaceOrientation ori = V18CurrentInterfaceOrientation();
-    self.iconView.transform = CGAffineTransformMakeRotation(V18RotationAngleForOrientation(ori));
-
-    CGFloat rad = w * 0.5f;
+    CGFloat rad = MIN(w, h) * 0.5f;
     self.pillContainer.layer.cornerRadius = rad;
     self.pillShadow.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:b cornerRadius:rad].CGPath;
 }
@@ -467,47 +525,65 @@ typedef enum {
 }
 
 - (void)triggerEdgeBounceHigh:(BOOL)high {
-    CGFloat dy = high ? -3.5f : 3.5f;
+    UIInterfaceOrientation ori = self.activeOrientation;
+    BOOL landscape = [self isLandscapeOrientation:ori];
+    CGFloat angle = V18RotationAngleForOrientation(ori);
+    CGAffineTransform base = CGAffineTransformMakeRotation(angle);
+    CGAffineTransform stretch = landscape
+        ? CGAffineTransformConcat(CGAffineTransformMakeScale(1.045f, 0.94f), CGAffineTransformMakeTranslation(high ? 3.5f : -3.5f, 0.0f))
+        : CGAffineTransformConcat(CGAffineTransformMakeScale(0.94f, 1.045f), CGAffineTransformMakeTranslation(0.0f, high ? -3.5f : 3.5f));
+    CGAffineTransform bounced = CGAffineTransformConcat(stretch, base);
+
     [UIView animateWithDuration:0.09 delay:0.0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
-        self.pillShadow.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.94f, 1.045f),
-                                                            CGAffineTransformMakeTranslation(0.0f, dy));
+        self.pillShadow.transform = bounced;
     } completion:^(BOOL finished) {
         [UIView animateWithDuration:0.18 delay:0.0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
-            self.pillShadow.transform = CGAffineTransformIdentity;
+            self.pillShadow.transform = base;
         } completion:nil];
     }];
+}
+
+static void V18GentleAnimate(NSTimeInterval duration, BOOL isExit, void (^animations)(void), void (^completion)(BOOL finished)) {
+    [CATransaction begin];
+    CAMediaTimingFunction *fn = isExit
+        ? [CAMediaTimingFunction functionWithControlPoints:0.42f :0.0f :0.28f :1.0f]
+        : [CAMediaTimingFunction functionWithControlPoints:0.22f :0.82f :0.30f :1.0f];
+    [CATransaction setAnimationTimingFunction:fn];
+    [UIView animateWithDuration:duration
+                          delay:0.0
+                        options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                     animations:animations
+                     completion:completion];
+    [CATransaction commit];
 }
 
 - (void)scheduleSlimAndDismiss {
     self.volumeEventGen += 1;
     NSUInteger myGen = self.volumeEventGen;
 
-    // Slim down cleanly into iconic 9pt iOS 18 bar after 0.72s if not dragging
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.72 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Slim down gently into iconic 9pt iOS 18 bar after 0.85s if not dragging
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (self.volumeEventGen != myGen || self.isDragging || self.stage == V18PillStageHidden) return;
         self.stage = V18PillStageSlim;
-        CGRect slimF = [self pillFrameForStage:V18PillStageSlim];
-        [UIView animateWithDuration:0.24 delay:0.0 options:(UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
-            self.pillShadow.frame = slimF;
-            [self layoutPillContentsForBounds:self.pillShadow.bounds volume:self.currentVolume stage:V18PillStageSlim];
-        } completion:nil];
+        V18GentleAnimate(0.34, NO, ^{
+            [self applyPillGeometryForStage:V18PillStageSlim volume:self.currentVolume orientation:self.activeOrientation];
+        }, nil);
     });
 
-    // Slide smoothly off left hardware edge after 1.65s idle
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Glide smoothly back off screen edge after 1.85s idle
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (self.volumeEventGen != myGen || self.isDragging || self.stage == V18PillStageHidden) return;
         self.stage = V18PillStageHidden;
         self.pressCountWhileVisible = 0;
         self.hudWindow.pillVisible = NO;
-        CGRect offF = [self pillFrameForStage:V18PillStageHidden];
-        [UIView animateWithDuration:0.26 delay:0.0 options:(UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState) animations:^{
-            self.pillShadow.frame = offF;
+        V18GentleAnimate(0.38, YES, ^{
+            self.pillShadow.center = [self pillCenterForStage:V18PillStageHidden orientation:self.activeOrientation];
             self.pillShadow.alpha = 0.0f;
-        } completion:^(BOOL finished) {
+        }, ^(BOOL finished) {
             if (self.volumeEventGen != myGen) return;
             self.pillShadow.hidden = YES;
             [self hideWindowIfIdle];
-        }];
+        });
     });
 }
 
@@ -516,8 +592,12 @@ typedef enum {
     if (fromSBHUD) self.lastSBHUDTime = CFAbsoluteTimeGetCurrent();
 
     [self ensureWindow];
+    UIInterfaceOrientation ori = V18CurrentInterfaceOrientation();
+    BOOL oriChanged = (self.stage != V18PillStageHidden && ori != self.activeOrientation);
+    self.activeOrientation = ori;
+
     float clamped = MAX(0.0f, MIN(1.0f, vol));
-    BOOL wasHidden = (self.stage == V18PillStageHidden || self.pillShadow.hidden);
+    BOOL wasHidden = (self.stage == V18PillStageHidden || self.pillShadow.hidden || oriChanged);
     BOOL atTopEdge = (!wasHidden && clamped >= 0.995f && self.currentVolume >= 0.995f);
     BOOL atBotEdge = (!wasHidden && clamped <= 0.005f && self.currentVolume <= 0.005f);
 
@@ -532,28 +612,24 @@ typedef enum {
     if (wasHidden) {
         self.pressCountWhileVisible = 1;
         self.stage = V18PillStageMedium;
-        self.pillShadow.transform = CGAffineTransformIdentity;
-        self.pillShadow.frame = [self pillFrameForStage:V18PillStageHidden];
+        [self applyPillGeometryForStage:V18PillStageHidden volume:clamped orientation:ori];
+        CGFloat angle = V18RotationAngleForOrientation(ori);
+        self.pillShadow.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.94f, 0.94f),
+                                                            CGAffineTransformMakeRotation(angle));
         self.pillShadow.alpha = 0.0f;
-        [self layoutPillContentsForBounds:self.pillShadow.bounds volume:clamped stage:V18PillStageMedium];
 
-        CGRect medF = [self pillFrameForStage:V18PillStageMedium];
-        [UIView animateWithDuration:0.22 delay:0.0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
-            self.pillShadow.frame = medF;
+        V18GentleAnimate(0.38, NO, ^{
+            [self applyPillGeometryForStage:V18PillStageMedium volume:clamped orientation:ori];
             self.pillShadow.alpha = 1.0f;
-            [self layoutPillContentsForBounds:self.pillShadow.bounds volume:clamped stage:V18PillStageMedium];
-        } completion:nil];
+        }, nil);
     } else {
         self.pressCountWhileVisible += 1;
-        // Just like iOS 18: after 2 quick taps, morph into sleek thin bar while sliding volume!
         V18PillStage targetStage = self.isDragging ? V18PillStageExpanded : ((self.pressCountWhileVisible >= 3) ? V18PillStageSlim : self.stage);
         self.stage = targetStage;
-        CGRect targetF = [self pillFrameForStage:targetStage];
-        [UIView animateWithDuration:0.14 delay:0.0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
-            self.pillShadow.frame = targetF;
+        V18GentleAnimate(0.20, NO, ^{
+            [self applyPillGeometryForStage:targetStage volume:clamped orientation:ori];
             self.pillShadow.alpha = 1.0f;
-            [self layoutPillContentsForBounds:self.pillShadow.bounds volume:clamped stage:targetStage];
-        } completion:nil];
+        }, nil);
 
         if (atTopEdge) [self triggerEdgeBounceHigh:YES];
         else if (atBotEdge) [self triggerEdgeBounceHigh:NO];
@@ -564,15 +640,21 @@ typedef enum {
     }
 }
 
-#pragma mark - Interactive Touch & Drag on the Side Volume Pill
+#pragma mark - Interactive Touch & Drag on the Volume Pill (Portrait & Landscape!)
 
-- (void)applyTouchPointToVolume:(CGPoint)ptInWindow {
-    CGRect f = self.pillShadow.frame;
-    CGFloat h = MAX(40.0f, f.size.height);
-    float frac = 1.0f - (float)((ptInWindow.y - f.origin.y) / h);
+- (void)applyTouchPointToVolume:(CGPoint)ptInPill {
+    CGRect b = self.pillShadow.bounds;
+    float frac = 0.5f;
+    if ([self isLandscapeOrientation:self.activeOrientation]) {
+        CGFloat w = MAX(40.0f, b.size.width);
+        frac = (float)(ptInPill.x / w);
+    } else {
+        CGFloat h = MAX(40.0f, b.size.height);
+        frac = 1.0f - (float)(ptInPill.y / h);
+    }
     frac = MAX(0.0f, MIN(1.0f, frac));
     self.currentVolume = frac;
-    [self layoutPillContentsForBounds:self.pillShadow.bounds volume:frac stage:V18PillStageExpanded];
+    [self applyPillGeometryForStage:V18PillStageExpanded volume:frac orientation:self.activeOrientation];
 
     self.isWritingFromDrag = YES;
     V18WriteSystemVolume(frac, self.isRingerMode);
@@ -582,26 +664,22 @@ typedef enum {
 - (void)onPillTap:(UITapGestureRecognizer *)tap {
     if (self.stage == V18PillStageHidden) return;
     self.stage = V18PillStageExpanded;
-    CGRect expF = [self pillFrameForStage:V18PillStageExpanded];
-    CGPoint pt = [tap locationInView:self.hudWindow];
-    [UIView animateWithDuration:0.18 delay:0.0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
-        self.pillShadow.frame = expF;
+    CGPoint pt = [tap locationInView:self.pillShadow];
+    V18GentleAnimate(0.26, NO, ^{
         [self applyTouchPointToVolume:pt];
-    } completion:nil];
+    }, nil);
     [self scheduleSlimAndDismiss];
 }
 
 - (void)onPillPan:(UIPanGestureRecognizer *)pan {
-    CGPoint pt = [pan locationInView:self.hudWindow];
+    CGPoint pt = [pan locationInView:self.pillShadow];
     if (pan.state == UIGestureRecognizerStateBegan) {
         self.isDragging = YES;
-        self.volumeEventGen += 1; // Pause auto-dismiss while finger is down
+        self.volumeEventGen += 1;
         self.stage = V18PillStageExpanded;
-        CGRect expF = [self pillFrameForStage:V18PillStageExpanded];
-        [UIView animateWithDuration:0.16 delay:0.0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
-            self.pillShadow.frame = expF;
-            [self layoutPillContentsForBounds:self.pillShadow.bounds volume:self.currentVolume stage:V18PillStageExpanded];
-        } completion:nil];
+        V18GentleAnimate(0.26, NO, ^{
+            [self applyPillGeometryForStage:V18PillStageExpanded volume:self.currentVolume orientation:self.activeOrientation];
+        }, nil);
         [self applyTouchPointToVolume:pt];
     } else if (pan.state == UIGestureRecognizerStateChanged) {
         [self applyTouchPointToVolume:pt];
@@ -649,10 +727,10 @@ typedef enum {
     self.mutePill.center = offCenter;
     self.mutePill.alpha = 0.0f;
 
-    [UIView animateWithDuration:0.26 delay:0.0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
+    V18GentleAnimate(0.38, NO, ^{
         self.mutePill.center = restCenter;
         self.mutePill.alpha = 1.0f;
-    } completion:^(BOOL finished) {
+    }, ^(BOOL finished) {
         // Subtle iOS 18 bell jiggle when toggling Silent/Ring
         if (self.muteEventGen != myGen) return;
         CAKeyframeAnimation *shake = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
@@ -666,18 +744,18 @@ typedef enum {
             nil];
         shake.duration = 0.38;
         [self.muteIcon.layer addAnimation:shake forKey:@"v18BellShake"];
-    }];
+    });
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.95 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (self.muteEventGen != myGen) return;
-        [UIView animateWithDuration:0.26 delay:0.0 options:(UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState) animations:^{
+        V18GentleAnimate(0.36, YES, ^{
             self.mutePill.center = offCenter;
             self.mutePill.alpha = 0.0f;
-        } completion:^(BOOL finished) {
+        }, ^(BOOL finished) {
             if (self.muteEventGen != myGen) return;
             self.mutePill.hidden = YES;
             [self hideWindowIfIdle];
-        }];
+        });
     });
 }
 
