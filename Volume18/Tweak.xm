@@ -57,6 +57,16 @@
 - (BOOL)getActiveCategoryVolume:(float *)volume andName:(NSString **)name;
 @end
 
+@interface V18SpringBoardStub : UIApplication
+- (id)_accessibilityFrontMostApplication;
+@end
+
+@interface V18SBApplicationStub : NSObject
+- (NSString *)displayIdentifier;
+@end
+
+static BOOL gV18MusicNowPlayingVisible = NO;
+
 // ============================================================================
 // Helpers: Localization, Active Orientation, System Volume Read/Write
 // ============================================================================
@@ -331,6 +341,7 @@ typedef enum {
 + (V18HUDManager *)shared;
 - (void)showVolume:(float)vol isRinger:(BOOL)isRinger headphones:(BOOL)hp fromSBHUD:(BOOL)fromSBHUD;
 - (void)showMuteSwitchSilent:(BOOL)silent;
+- (void)hideWindowIfIdle;
 @end
 
 @implementation V18HUDManager
@@ -819,6 +830,40 @@ static BOOL V18IsControlCenterOpen(void) {
     return (w && !w.hidden && w.alpha > 0.05f);
 }
 
+static BOOL V18IsMusicNowPlayingOpen(void) {
+    if (!gV18MusicNowPlayingVisible) return NO;
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app && [app respondsToSelector:@selector(_accessibilityFrontMostApplication)]) {
+        id front = [(V18SpringBoardStub *)app _accessibilityFrontMostApplication];
+        if (front && [front respondsToSelector:@selector(displayIdentifier)]) {
+            NSString *bid = [(V18SBApplicationStub *)front displayIdentifier];
+            return ([bid isKindOfClass:[NSString class]] && [bid isEqualToString:@"com.apple.mobileipod"]);
+        }
+        return NO;
+    }
+    return NO;
+}
+
+static void V18MusicNowPlayingChangedCB(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    if (!name) return;
+    BOOL show = (CFStringCompare(name, CFSTR("com.music18.nowplaying.show"), 0) == kCFCompareEqualTo);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gV18MusicNowPlayingVisible = show;
+        if (show) {
+            V18HUDManager *mgr = [V18HUDManager shared];
+            if (mgr.stage != V18PillStageHidden && mgr.hudWindow && !mgr.hudWindow.hidden) {
+                mgr.volumeEventGen += 1;
+                mgr.stage = V18PillStageHidden;
+                mgr.pressCountWhileVisible = 0;
+                mgr.hudWindow.pillVisible = NO;
+                mgr.pillShadow.alpha = 0.0f;
+                mgr.pillShadow.hidden = YES;
+                [mgr hideWindowIfIdle];
+            }
+        }
+    });
+}
+
 static BOOL V18HandleStockHUDView(id view) {
     if (!view) return NO;
     Class volCls = NSClassFromString(@"SBVolumeHUDView");
@@ -832,7 +877,7 @@ static BOOL V18HandleStockHUDView(id view) {
     }
 
     if (volCls && [view isKindOfClass:volCls]) {
-        if (V18IsControlCenterOpen()) return YES;
+        if (V18IsControlCenterOpen() || V18IsMusicNowPlayingOpen()) return YES;
         SBVolumeHUDView *vv = (SBVolumeHUDView *)view;
         float prog = [vv respondsToSelector:@selector(progress)] ? [vv progress] : 0.5f;
         int mode = [vv respondsToSelector:@selector(mode)] ? [vv mode] : 0;
@@ -863,7 +908,7 @@ static BOOL V18HandleStockHUDView(id view) {
 
 - (void)increaseVolume {
     %orig;
-    if (V18IsControlCenterOpen()) return;
+    if (V18IsControlCenterOpen() || V18IsMusicNowPlayingOpen()) return;
     V18HUDManager *mgr = [V18HUDManager shared];
     if (mgr.isWritingFromDrag) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -879,7 +924,7 @@ static BOOL V18HandleStockHUDView(id view) {
 
 - (void)decreaseVolume {
     %orig;
-    if (V18IsControlCenterOpen()) return;
+    if (V18IsControlCenterOpen() || V18IsMusicNowPlayingOpen()) return;
     V18HUDManager *mgr = [V18HUDManager shared];
     if (mgr.isWritingFromDrag) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -894,3 +939,13 @@ static BOOL V18HandleStockHUDView(id view) {
 }
 
 %end
+
+%ctor {
+    CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterAddObserver(darwin, NULL, V18MusicNowPlayingChangedCB,
+                                    CFSTR("com.music18.nowplaying.show"), NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(darwin, NULL, V18MusicNowPlayingChangedCB,
+                                    CFSTR("com.music18.nowplaying.hide"), NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+}
